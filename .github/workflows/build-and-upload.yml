@@ -1,0 +1,115 @@
+name: Build and upload Belnet GUI
+
+on:
+  push:
+    branches:
+      - '**'
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - '**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: ubuntu-latest
+            target: linux
+          - name: Windows
+            os: windows-latest
+            target: windows
+
+    defaults:
+      run:
+        working-directory: belnet-gui
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: belnet-gui/.nvmrc
+          cache: yarn
+          cache-dependency-path: belnet-gui/yarn.lock
+
+      - name: Install Linux build dependencies
+        if: matrix.target == 'linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm libarchive-tools
+
+      - name: Install dependencies
+        run: yarn install --frozen-lockfile
+
+      - name: Build Linux packages
+        if: matrix.target == 'linux'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          yarn appImage
+          yarn deb
+
+      - name: Build Windows portable package
+        if: matrix.target == 'windows'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: yarn win32
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: belnet-gui-${{ matrix.target }}-${{ github.sha }}
+          path: |
+            belnet-gui/release/*.AppImage
+            belnet-gui/release/*.deb
+            belnet-gui/release/*.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload packages to server
+        if: github.event_name != 'pull_request'
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USERNAME: ${{ secrets.SSH_USERNAME }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          SSH_REMOTE_DIR: ${{ secrets.SSH_REMOTE_DIR }}
+        shell: bash
+        run: |
+          if [[ -z "$SSH_HOST" || -z "$SSH_USERNAME" || -z "$SSH_PRIVATE_KEY" || -z "$SSH_REMOTE_DIR" ]]; then
+            echo "Server upload skipped: SSH_HOST, SSH_USERNAME, SSH_PRIVATE_KEY, and SSH_REMOTE_DIR must be configured."
+            exit 0
+          fi
+
+          mkdir -p "$HOME/.ssh"
+          printf '%s\n' "$SSH_PRIVATE_KEY" > "$HOME/.ssh/id_ci"
+          chmod 600 "$HOME/.ssh/id_ci"
+
+          port="${SSH_PORT:-22}"
+          ssh-keyscan -H -p "$port" "$SSH_HOST" >> "$HOME/.ssh/known_hosts" 2>/dev/null
+
+          ssh_opts="-i $HOME/.ssh/id_ci -p $port -o StrictHostKeyChecking=yes"
+
+          remote_dir="$SSH_REMOTE_DIR/${GITHUB_REPOSITORY#*/}/${GITHUB_REF_NAME//[^A-Za-z0-9._-]/-}/${{ matrix.target }}"
+          ssh $ssh_opts "$SSH_USERNAME@$SSH_HOST" "mkdir -p '$remote_dir'"
+
+          if [[ "${{ matrix.target }}" == "linux" ]]; then
+            scp $ssh_opts release/*.AppImage release/*.deb "$SSH_USERNAME@$SSH_HOST:$remote_dir/"
+          else
+            scp $ssh_opts release/*.exe "$SSH_USERNAME@$SSH_HOST:$remote_dir/"
+          fi
